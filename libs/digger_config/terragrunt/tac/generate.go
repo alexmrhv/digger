@@ -2,6 +2,7 @@ package tac
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"regexp"
 	"sort"
@@ -703,6 +704,23 @@ func Parse(gitRoot string, projectHclFiles []string, createHclProjectExternalChi
 		return nil, nil, err
 	}
 	gitRoot = absoluteGitRoot + string(filepath.Separator)
+
+	// Process terragrunt stacks if enabled
+	var stackPathMap map[string]string
+	if enableTerragruntStacks {
+		stackOpts, err := options.NewTerragruntOptionsWithConfigPath(gitRoot)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to create terragrunt options for stack processing: %v", err)
+		}
+		stackPathMap, err = processAllStacks(gitRoot, stackOpts)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to process terragrunt stacks: %v", err)
+		}
+		if stackPathMap != nil {
+			defer cleanupStacks(stackPathMap)
+		}
+	}
+
 	workingDirs := []string{gitRoot}
 	projectHclDirMap := map[string][]string{}
 	var projectHclDirs []string
@@ -739,6 +757,18 @@ func Parse(gitRoot string, projectHclFiles []string, createHclProjectExternalChi
 		terragruntFiles, err := getAllTerragruntFiles(filterPaths, projectHclFiles, workingDir)
 		if err != nil {
 			return nil, nil, err
+		}
+
+		// Filter out .terragrunt-stack paths when stacks are disabled to prevent
+		// accidental pickup of leftover generated files.
+		if !enableTerragruntStacks {
+			filtered := terragruntFiles[:0]
+			for _, f := range terragruntFiles {
+				if !pathContainsStackDir(f) {
+					filtered = append(filtered, f)
+				}
+			}
+			terragruntFiles = filtered
 		}
 
 		if len(projectHclDirs) == 0 || createHclProjectChilds || (createHclProjectExternalChilds && workingDir == gitRoot) {
