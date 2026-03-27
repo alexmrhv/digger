@@ -140,6 +140,24 @@ generate_projects:
   Preserve existing project configurations when regenerating.
 </ParamField>
 
+### Terragrunt Stacks
+
+<ParamField path="enableTerragruntStacks" type="boolean" default="false">
+  Enable support for [Terragrunt Stacks](https://terragrunt.gruntwork.io/docs/features/stacks/). When enabled, Digger discovers `terragrunt.stack.hcl` files, generates the unit projects defined in them, and includes them in the dependency graph. Generated paths are normalized so that the internal `.terragrunt-stack/` directory is stripped from project names. Can also be enabled via the `DIGGER_ENABLE_TERRAGRUNT_STACKS` environment variable.
+</ParamField>
+
+### Remote Source Authentication
+
+These environment variables are used when `enableTerragruntStacks` is `true` and stack units reference private remote sources (e.g., a private GitHub module catalog).
+
+<ParamField path="DIGGER_GITHUB_TOKEN" type="env var">
+  GitHub token used to authenticate when fetching remote stack unit sources. Typically set automatically by the Digger backend (GitHub App installation token). Tried first in the authentication fallback chain.
+</ParamField>
+
+<ParamField path="DIGGER_CATALOG_ACCESS_TOKEN" type="env var">
+  Fallback token for fetching remote stack unit sources from repositories outside the current GitHub App installation scope (e.g., a shared module catalog in a different org). Used when `DIGGER_GITHUB_TOKEN` is not set or fails.
+</ParamField>
+
 ### AWS Configuration
 
 <ParamField path="aws_role_to_assume" type="object">
@@ -183,6 +201,22 @@ generate_projects:
     defaultWorkflow: terragrunt-workflow
     preserveProjects: true
 ```
+
+### Terragrunt Stacks
+
+```yml
+generate_projects:
+  blocks:
+    - block_name: infrastructure
+      terragrunt: true
+      root_dir: infrastructure/live
+      terragrunt_parsing:
+        enableTerragruntStacks: true
+        cascadeDependencies: true
+        autoPlan: true
+```
+
+With a stack file like `infrastructure/live/prod/us-east-1/stateful-lambda-service/terragrunt.stack.hcl`, Digger will generate projects for each unit defined in the stack. The generated project paths are normalized — for example, a unit with `path = "service"` appears as `prod/us-east-1/stateful-lambda-service/service` rather than `prod/us-east-1/stateful-lambda-service/.terragrunt-stack/service`.
 
 ### Advanced Configuration with Filtering
 

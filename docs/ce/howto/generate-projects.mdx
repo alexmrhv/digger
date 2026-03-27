@@ -78,6 +78,40 @@ generate_projects
         workflow_file: digger_workflow_staging.yml
 ```
 
+# Blocks syntax with Terragrunt Stacks
+
+[Terragrunt Stacks](https://terragrunt.gruntwork.io/docs/features/stacks/) allow you to define a collection of Terragrunt units in a single `terragrunt.stack.hcl` file. Digger can discover these stack files, generate the unit projects, and include them as first-class citizens in the dependency graph.
+
+To enable stacks support, set `enableTerragruntStacks: true` in your block's `terragrunt_parsing` configuration:
+
+```yml
+generate_projects:
+  blocks:
+    - block_name: infrastructure
+      terragrunt: true
+      root_dir: infrastructure/live
+      terragrunt_parsing:
+        enableTerragruntStacks: true
+        cascadeDependencies: true
+        autoPlan: true
+```
+
+Alternatively, you can enable stacks for all blocks via the `DIGGER_ENABLE_TERRAGRUNT_STACKS=true` environment variable without modifying `digger.yml`.
+
+When stacks are enabled, Digger will:
+
+1. Discover all `terragrunt.stack.hcl` files under the root directory
+2. Parse each stack file and generate a project for every `unit` block
+3. Normalize project paths by stripping the internal `.terragrunt-stack/` directory
+4. Include stack-generated projects in the dependency graph alongside regular Terragrunt projects
+
+For example, given a stack file at `prod/us-east-1/app/terragrunt.stack.hcl` with units for `service`, `db`, and `role`, Digger generates projects at:
+- `prod/us-east-1/app/service`
+- `prod/us-east-1/app/db`
+- `prod/us-east-1/app/role`
+
+If stack units reference private remote sources (e.g., a GitHub module catalog), set `DIGGER_GITHUB_TOKEN` or `DIGGER_CATALOG_ACCESS_TOKEN` to authenticate. See [Terragrunt Parsing Reference](/ce/reference/terragrunt-parsing#remote-source-authentication) for details.
+
 # Caching digger config
 
 In cases where there is a very large terragrunt monorepo and the generation takes alot of time you can

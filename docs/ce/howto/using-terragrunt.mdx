@@ -70,6 +70,35 @@ jobs:
           terragrunt-version: 0.44.1
 ```
 
+# Terragrunt Stacks
+
+Digger supports [Terragrunt Stacks](https://terragrunt.gruntwork.io/docs/features/stacks/) — a feature where a `terragrunt.stack.hcl` file defines a collection of `unit` blocks, each referencing a source module. This is useful for composing multiple infrastructure components (e.g., a Lambda function, DynamoDB table, and IAM role) into a single deployable stack.
+
+To enable stacks support, add `enableTerragruntStacks: true` to your `terragrunt_parsing` configuration:
+
+```yml
+generate_projects:
+  blocks:
+    - block_name: infrastructure
+      terragrunt: true
+      root_dir: infrastructure/live
+      terragrunt_parsing:
+        enableTerragruntStacks: true
+        cascadeDependencies: true
+```
+
+Or set the `DIGGER_ENABLE_TERRAGRUNT_STACKS=true` environment variable.
+
+When enabled, Digger will:
+- Discover `terragrunt.stack.hcl` files alongside regular `terragrunt.hcl` files
+- Generate a project for each `unit` block defined in the stack
+- Resolve dependencies between stack-generated and non-stack projects
+- Clean up generated `.terragrunt-stack/` directories after parsing
+
+Stack units can use local sources (relative paths) or remote sources (GitHub URLs, S3, etc.). For private remote sources, Digger authenticates using `DIGGER_GITHUB_TOKEN` (set automatically by the backend) or `DIGGER_CATALOG_ACCESS_TOKEN` (for cross-org module catalogs).
+
+For the full reference of stacks-related options, see [Terragrunt Parsing Reference](/ce/reference/terragrunt-parsing#terragrunt-stacks).
+
 ### Note regarding SOPS
 
 Since currently the generation happens in the backend where no access to SOPS variables exist this means

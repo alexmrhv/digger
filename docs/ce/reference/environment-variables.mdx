@@ -442,6 +442,26 @@ When using the bundled PostgreSQL container:
 
 
 
+## Digger Project Generation
+
+Environment variables that control Digger's project discovery and generation behavior.
+
+### Terragrunt Stacks
+
+<ParamField path="DIGGER_ENABLE_TERRAGRUNT_STACKS" type="string" default="false">
+  Set to `true` to enable [Terragrunt Stacks](/ce/reference/terragrunt-parsing#terragrunt-stacks) support. When enabled, Digger discovers `terragrunt.stack.hcl` files and generates projects for each unit defined in them. Can also be enabled per-block via `enableTerragruntStacks: true` in `terragrunt_parsing` configuration.
+</ParamField>
+
+<ParamField path="DIGGER_GITHUB_TOKEN" type="string">
+  GitHub token for authenticating when fetching private remote sources in stack units. Typically set automatically by the Digger backend via GitHub App installation tokens.
+</ParamField>
+
+<ParamField path="DIGGER_CATALOG_ACCESS_TOKEN" type="string">
+  Fallback token for fetching private remote stack unit sources from repositories outside the current GitHub App installation scope (e.g., a shared module catalog in a different organization). Used when `DIGGER_GITHUB_TOKEN` is not set or fails authentication.
+</ParamField>
+
+---
+
 ## See Also
 
 - [Self-host with Docker](/ce/self-host/deploy-docker)
