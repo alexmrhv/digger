@@ -818,6 +818,14 @@ func hydrateDiggerConfigYamlWithTerragrunt(configYaml *DiggerConfigYaml, parsing
 		executionOrderGroups = *parsingConfig.ExecutionOrderGroups
 	}
 
+	enableTerragruntStacks := false
+	if parsingConfig.EnableTerragruntStacks != nil {
+		enableTerragruntStacks = *parsingConfig.EnableTerragruntStacks
+	}
+	if os.Getenv("DIGGER_ENABLE_TERRAGRUNT_STACKS") == "true" {
+		enableTerragruntStacks = true
+	}
+
 	workflowFile := "digger_workflow.yml"
 	if parsingConfig.WorkflowFile != "" {
 		workflowFile = parsingConfig.WorkflowFile
@@ -854,6 +862,7 @@ func hydrateDiggerConfigYamlWithTerragrunt(configYaml *DiggerConfigYaml, parsing
 		parsingConfig.UseProjectMarkers,
 		executionOrderGroups,
 		parsingConfig.TriggerProjectsFromDirOnly,
+		enableTerragruntStacks,
 		cachedConfig,
 	)
 	if err != nil {

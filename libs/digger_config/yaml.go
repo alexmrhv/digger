@@ -191,6 +191,7 @@ type TerragruntParsingConfig struct {
 	AwsRoleToAssume                *AssumeRoleForProjectConfig `yaml:"aws_role_to_assume,omitempty"`
 	AwsCognitoOidcConfig           *AwsCognitoOidcConfig       `yaml:"aws_cognito_oidc,omitempty"`
 	DependsOnOrdering              *bool                       `yaml:"dependsOnOrdering,omitempty"`
+	EnableTerragruntStacks         *bool                       `yaml:"enableTerragruntStacks,omitempty"`
 }
 
 func (c *ReportingConfigYaml) UnmarshalYAML(unmarshal func(any) error) error {
