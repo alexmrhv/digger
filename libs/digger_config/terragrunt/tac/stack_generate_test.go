@@ -65,7 +65,7 @@ func TestGenerateStack(t *testing.T) {
 	sf, err := parseStackFile(absPath, opts)
 	require.NoError(t, err)
 
-	err = generateStack(sf)
+	err = generateStack(sf, "")
 	require.NoError(t, err)
 	defer cleanupStacks(map[string]string{
 		filepath.Join(sf.Dir, StackDir, "vpc"): sf.Dir,
@@ -107,6 +107,68 @@ func TestPathContainsStackDir(t *testing.T) {
 	assert.False(t, pathContainsStackDir("/foo/bar/baz"))
 }
 
+func TestIsRemoteSource(t *testing.T) {
+	// Remote sources
+	assert.True(t, isRemoteSource("github.com/org/repo//modules/vpc"))
+	assert.True(t, isRemoteSource("github.com/org/repo//modules/vpc?ref=v1.0"))
+	assert.True(t, isRemoteSource("gitlab.com/org/repo"))
+	assert.True(t, isRemoteSource("bitbucket.org/org/repo"))
+	assert.True(t, isRemoteSource("git::https://github.com/org/repo.git"))
+	assert.True(t, isRemoteSource("git::https://github.com/org/repo.git//modules/vpc"))
+	assert.True(t, isRemoteSource("https://example.com/module.zip"))
+	assert.True(t, isRemoteSource("ssh://git@github.com/org/repo.git"))
+	assert.True(t, isRemoteSource("git@github.com:org/repo.git"))
+	assert.True(t, isRemoteSource("s3::https://s3.amazonaws.com/bucket/module.zip"))
+
+	// Local sources
+	assert.False(t, isRemoteSource("./modules/vpc"))
+	assert.False(t, isRemoteSource("../shared/vpc"))
+	assert.False(t, isRemoteSource("/absolute/path/to/module"))
+	assert.False(t, isRemoteSource("modules/vpc"))
+}
+
+func TestInjectTokenIntoSource(t *testing.T) {
+	token := "ghp_test123"
+
+	// GitHub shorthand
+	result := injectTokenIntoSource("github.com/org/repo//modules/vpc?ref=v1.0", token)
+	assert.Equal(t, "git::https://x-access-token:ghp_test123@github.com/org/repo.git//modules/vpc?ref=v1.0", result)
+
+	// GitHub shorthand without subdir
+	result = injectTokenIntoSource("github.com/org/repo", token)
+	assert.Equal(t, "git::https://x-access-token:ghp_test123@github.com/org/repo.git", result)
+
+	// HTTPS URL without auth
+	result = injectTokenIntoSource("https://github.com/org/repo.git", token)
+	assert.Equal(t, "https://x-access-token:ghp_test123@github.com/org/repo.git", result)
+
+	// git:: prefixed HTTPS URL
+	result = injectTokenIntoSource("git::https://github.com/org/repo.git//modules/vpc", token)
+	assert.Equal(t, "git::https://x-access-token:ghp_test123@github.com/org/repo.git//modules/vpc", result)
+
+	// Empty token returns source unchanged
+	result = injectTokenIntoSource("github.com/org/repo", "")
+	assert.Equal(t, "github.com/org/repo", result)
+
+	// Non-GitHub URL without HTTPS - returned unchanged
+	result = injectTokenIntoSource("git@github.com:org/repo.git", token)
+	assert.Equal(t, "git@github.com:org/repo.git", result)
+}
+
+func TestSplitGetterSuffix(t *testing.T) {
+	main, suffix := splitGetterSuffix("github.com/org/repo//modules/vpc?ref=v1")
+	assert.Equal(t, "github.com/org/repo", main)
+	assert.Equal(t, "//modules/vpc?ref=v1", suffix)
+
+	main, suffix = splitGetterSuffix("github.com/org/repo?ref=v1")
+	assert.Equal(t, "github.com/org/repo", main)
+	assert.Equal(t, "?ref=v1", suffix)
+
+	main, suffix = splitGetterSuffix("github.com/org/repo")
+	assert.Equal(t, "github.com/org/repo", main)
+	assert.Equal(t, "", suffix)
+}
+
 func TestStacksParseIntegration(t *testing.T) {
 	resetForRun()
 
@@ -119,6 +181,7 @@ func TestStacksParseIntegration(t *testing.T) {
 		false, true, false, true, "", nil, false, "", "_",
 		false, false, true, false, false, false,
 		true, // enableTerragruntStacks
+		"",   // vcsToken
 		nil,
 	)
 	require.NoError(t, err)
@@ -166,6 +229,7 @@ func TestStacksDisabledFiltersStackPaths(t *testing.T) {
 		false, true, false, true, "", nil, false, "", "_",
 		false, false, true, false, false, false,
 		false, // enableTerragruntStacks disabled
+		"",    // vcsToken
 		nil,
 	)
 	require.NoError(t, err)

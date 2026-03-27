@@ -4,10 +4,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
+	getter "github.com/hashicorp/go-getter"
 	"github.com/gruntwork-io/terragrunt/pkg/options"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -124,13 +127,144 @@ func parseStackFile(stackFilePath string, terragruntOptions *options.TerragruntO
 	return sf, nil
 }
 
+// isRemoteSource returns true if the source string looks like a remote URL
+// (e.g., github.com/..., git::https://..., https://...) rather than a local path.
+func isRemoteSource(source string) bool {
+	// go-getter prefixes like git::, hg::, s3::, gcs::
+	if regexp.MustCompile(`^[a-z][a-z0-9+\-]*::`).MatchString(source) {
+		return true
+	}
+	// GitHub/GitLab/Bitbucket shorthand: github.com/org/repo
+	if regexp.MustCompile(`^(github\.com|gitlab\.com|bitbucket\.org)/`).MatchString(source) {
+		return true
+	}
+	// Explicit URL schemes
+	if strings.HasPrefix(source, "https://") || strings.HasPrefix(source, "http://") ||
+		strings.HasPrefix(source, "ssh://") || strings.HasPrefix(source, "git@") {
+		return true
+	}
+	return false
+}
+
+// injectTokenIntoSource rewrites a GitHub-style source URL to include HTTPS token auth.
+// For non-GitHub URLs or unrecognized formats, returns the source unchanged.
+func injectTokenIntoSource(source, token string) string {
+	if token == "" {
+		return source
+	}
+
+	// Extract go-getter prefix (e.g., "git::")
+	prefix := ""
+	remainder := source
+	if idx := strings.Index(source, "::"); idx != -1 {
+		prefix = source[:idx+2]
+		remainder = source[idx+2:]
+	}
+
+	// Handle github.com/org/repo shorthand -> git::https://x-access-token:TOKEN@github.com/org/repo.git
+	if regexp.MustCompile(`^(github\.com|gitlab\.com|bitbucket\.org)/`).MatchString(remainder) {
+		// Split off any //subdir or ?ref= suffix
+		mainPath, suffix := splitGetterSuffix(remainder)
+		return fmt.Sprintf("git::https://x-access-token:%s@%s.git%s", url.PathEscape(token), mainPath, suffix)
+	}
+
+	// Handle https:// URLs — inject token as basic auth
+	if strings.HasPrefix(remainder, "https://") {
+		parsed, err := url.Parse(remainder)
+		if err == nil && parsed.User == nil {
+			parsed.User = url.UserPassword("x-access-token", token)
+			return prefix + parsed.String()
+		}
+	}
+
+	return source
+}
+
+// splitGetterSuffix splits a go-getter source into the main path and any
+// //subdir and/or ?ref= suffix. E.g.:
+//
+//	"github.com/org/repo//modules/vpc?ref=v1" -> ("github.com/org/repo", "//modules/vpc?ref=v1")
+func splitGetterSuffix(source string) (string, string) {
+	// Find //subdir marker
+	if idx := strings.Index(source, "//"); idx != -1 {
+		return source[:idx], source[idx:]
+	}
+	// Find ?query marker
+	if idx := strings.Index(source, "?"); idx != -1 {
+		return source[:idx], source[idx:]
+	}
+	return source, ""
+}
+
+// fetchRemoteSource downloads a remote source to destDir using go-getter.
+// It tries the provided token first, then falls back to DIGGER_CATALOG_ACCESS_TOKEN.
+func fetchRemoteSource(source, destDir, vcsToken string) error {
+	// Try with provided VCS token first
+	if vcsToken != "" {
+		authedSource := injectTokenIntoSource(source, vcsToken)
+		err := getterGet(destDir, authedSource)
+		if err == nil {
+			return nil
+		}
+		slog.Debug("Failed to fetch with VCS token, trying fallback", "source", source, "error", err)
+	}
+
+	// Fallback to catalog access token
+	catalogToken := os.Getenv("DIGGER_CATALOG_ACCESS_TOKEN")
+	if catalogToken != "" {
+		authedSource := injectTokenIntoSource(source, catalogToken)
+		err := getterGet(destDir, authedSource)
+		if err == nil {
+			return nil
+		}
+		slog.Debug("Failed to fetch with catalog token", "source", source, "error", err)
+	}
+
+	// Try without any token (public repos)
+	err := getterGet(destDir, source)
+	if err != nil {
+		hint := ""
+		if vcsToken == "" && catalogToken == "" {
+			hint = " (for private repos, set DIGGER_CATALOG_ACCESS_TOKEN)"
+		}
+		return fmt.Errorf("failed to fetch remote source %s%s: %w", source, hint, err)
+	}
+	return nil
+}
+
+// getterGet wraps go-getter's GetAny for downloading remote sources.
+func getterGet(dst, src string) error {
+	pwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	client := &getter.Client{
+		Src:  src,
+		Dst:  dst,
+		Pwd:  pwd,
+		Mode: getter.ClientModeAny,
+	}
+	return client.Get()
+}
+
 // generateStack creates .terragrunt-stack/ directories with copied source files for each unit.
-func generateStack(sf *StackFile) error {
+// For local sources, files are copied directly. For remote sources, go-getter is used with
+// optional token authentication.
+func generateStack(sf *StackFile, vcsToken string) error {
 	stackOutputDir := filepath.Join(sf.Dir, StackDir)
 
 	for _, unit := range sf.Units {
 		unitDestDir := filepath.Join(stackOutputDir, unit.Path)
 
+		if isRemoteSource(unit.Source) {
+			if err := fetchRemoteSource(unit.Source, unitDestDir, vcsToken); err != nil {
+				return fmt.Errorf("fetching remote source for unit %q: %w", unit.Name, err)
+			}
+			slog.Debug("Generated stack unit from remote source", "name", unit.Name, "dest", unitDestDir, "source", unit.Source)
+			continue
+		}
+
+		// Local source handling
 		sourcePath := unit.Source
 		if !filepath.IsAbs(sourcePath) {
 			sourcePath = filepath.Join(sf.Dir, sourcePath)
@@ -158,8 +292,9 @@ func generateStack(sf *StackFile) error {
 }
 
 // processAllStacks discovers, parses, and generates all terragrunt stacks under gitRoot.
+// vcsToken is used for authenticating remote source downloads.
 // Returns a map from generated path -> original stack directory for cleanup and path normalization.
-func processAllStacks(gitRoot string, terragruntOptions *options.TerragruntOptions) (map[string]string, error) {
+func processAllStacks(gitRoot string, terragruntOptions *options.TerragruntOptions, vcsToken string) (map[string]string, error) {
 	stackFiles, err := discoverStackFiles(gitRoot)
 	if err != nil {
 		return nil, fmt.Errorf("discovering stack files: %w", err)
@@ -179,7 +314,7 @@ func processAllStacks(gitRoot string, terragruntOptions *options.TerragruntOptio
 			return nil, fmt.Errorf("parsing stack file %s: %w", stackFilePath, err)
 		}
 
-		if err := generateStack(sf); err != nil {
+		if err := generateStack(sf, vcsToken); err != nil {
 			return nil, fmt.Errorf("generating stack from %s: %w", stackFilePath, err)
 		}
 

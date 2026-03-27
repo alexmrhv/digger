@@ -826,6 +826,15 @@ func hydrateDiggerConfigYamlWithTerragrunt(configYaml *DiggerConfigYaml, parsing
 		enableTerragruntStacks = true
 	}
 
+	// Resolve VCS token for remote stack source authentication (only used when stacks are enabled)
+	vcsToken := ""
+	if enableTerragruntStacks {
+		vcsToken = os.Getenv("DIGGER_GITHUB_TOKEN")
+		if vcsToken == "" {
+			vcsToken = os.Getenv("DIGGER_CATALOG_ACCESS_TOKEN")
+		}
+	}
+
 	workflowFile := "digger_workflow.yml"
 	if parsingConfig.WorkflowFile != "" {
 		workflowFile = parsingConfig.WorkflowFile
@@ -863,6 +872,7 @@ func hydrateDiggerConfigYamlWithTerragrunt(configYaml *DiggerConfigYaml, parsing
 		executionOrderGroups,
 		parsingConfig.TriggerProjectsFromDirOnly,
 		enableTerragruntStacks,
+		vcsToken,
 		cachedConfig,
 	)
 	if err != nil {
