@@ -226,6 +226,25 @@ func pathContainsStackDir(p string) bool {
 	return strings.Contains(filepath.ToSlash(p), StackDir)
 }
 
+// FindParentStackFile walks up the directory tree from root/projectDir looking for a terragrunt.stack.hcl file.
+// Returns the path to the stack file if found, or empty string if not.
+func FindParentStackFile(root, projectDir string) string {
+	dir := filepath.Join(root, projectDir)
+	absRoot := filepath.Clean(root)
+	for {
+		candidate := filepath.Join(dir, DefaultStackFile)
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir || !strings.HasPrefix(parent, absRoot) {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
 // copyDir recursively copies a directory tree from src to dst.
 func copyDir(src, dst string) error {
 	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {

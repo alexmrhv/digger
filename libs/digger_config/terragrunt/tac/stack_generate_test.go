@@ -131,9 +131,9 @@ func TestStacksParseIntegration(t *testing.T) {
 		projectDirs = append(projectDirs, p.Dir)
 	}
 
-	// Stack-generated units should be present
-	assert.Contains(t, projectDirs, filepath.ToSlash(".terragrunt-stack/vpc"))
-	assert.Contains(t, projectDirs, filepath.ToSlash(".terragrunt-stack/rds"))
+	// Stack-generated units should be present with normalized paths (no .terragrunt-stack/)
+	assert.Contains(t, projectDirs, "vpc")
+	assert.Contains(t, projectDirs, "rds")
 	// Standalone project
 	assert.Contains(t, projectDirs, "standalone")
 

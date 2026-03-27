@@ -876,6 +876,14 @@ func hydrateDiggerConfigYamlWithTerragrunt(configYaml *DiggerConfigYaml, parsing
 		atlantisConfig.Projects = lo.Filter(atlantisConfig.Projects, func(p tac.AtlantisProject, _ int) bool {
 			terragruntPath := path.Join(root, p.Dir, "terragrunt.hcl")
 			if _, err := os.Stat(terragruntPath); errors.Is(err, os.ErrNotExist) {
+				// For stack-generated projects, the terragrunt.hcl lives under .terragrunt-stack/
+				// but p.Dir has been normalized. Check for a parent terragrunt.stack.hcl instead.
+				if enableTerragruntStacks {
+					stackFilePath := tac.FindParentStackFile(root, p.Dir)
+					if stackFilePath != "" {
+						return true
+					}
+				}
 				return false
 			}
 			return true

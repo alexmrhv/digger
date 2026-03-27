@@ -367,6 +367,11 @@ func createProject(ignoreParentTerragrunt bool, ignoreDependencyBlocks bool, git
 		relativeSourceDir = "."
 	}
 
+	// Normalize stack-generated paths by stripping .terragrunt-stack/ segments
+	if pathContainsStackDir(relativeSourceDir) {
+		relativeSourceDir = normalizeStackPath(relativeSourceDir)
+	}
+
 	if triggerProjectsFromDirOnly {
 		// TODO: Figure out easy way to make it also work with other values of gitRoot through prefix matching
 		if relativeSourceDir == "." {
@@ -404,7 +409,11 @@ func createProject(ignoreParentTerragrunt bool, ignoreDependencyBlocks bool, git
 		if !filepath.IsAbs(absolutePath) {
 			absolutePath = makePathAbsolute(gitRoot, dependencyPath, sourcePath)
 		}
-		potentialProjectDependencies = append(potentialProjectDependencies, SanitizeDirName(filepath.Dir(strings.TrimPrefix(absolutePath, gitRoot)), "_"))
+		depDir := filepath.Dir(strings.TrimPrefix(absolutePath, gitRoot))
+		if pathContainsStackDir(depDir) {
+			depDir = normalizeStackPath(depDir)
+		}
+		potentialProjectDependencies = append(potentialProjectDependencies, SanitizeDirName(depDir, "_"))
 
 		relativePath, err := filepath.Rel(absoluteSourceDir, absolutePath)
 		if err != nil {
