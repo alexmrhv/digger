@@ -11,15 +11,25 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+const stacksExampleDir = "test_examples/terragrunt-infrastructure-live-stacks-example"
+
 func TestDiscoverStackFiles(t *testing.T) {
-	absPath, err := filepath.Abs("test_examples/stacks")
+	absPath, err := filepath.Abs(stacksExampleDir)
 	require.NoError(t, err)
 
 	files, err := discoverStackFiles(absPath)
 	require.NoError(t, err)
 
-	assert.Len(t, files, 1)
-	assert.Equal(t, filepath.Join(absPath, "terragrunt.stack.hcl"), files[0])
+	assert.Len(t, files, 2)
+
+	// Collect relative paths for easier assertion
+	relPaths := make([]string, len(files))
+	for i, f := range files {
+		rel, _ := filepath.Rel(absPath, f)
+		relPaths[i] = filepath.ToSlash(rel)
+	}
+	assert.Contains(t, relPaths, "non-prod/us-east-1/stateful-lambda-service/terragrunt.stack.hcl")
+	assert.Contains(t, relPaths, "prod/us-east-1/stateful-lambda-service/terragrunt.stack.hcl")
 }
 
 func TestDiscoverStackFilesNoStacks(t *testing.T) {
@@ -33,7 +43,7 @@ func TestDiscoverStackFilesNoStacks(t *testing.T) {
 }
 
 func TestParseStackFile(t *testing.T) {
-	absPath, err := filepath.Abs("test_examples/stacks/terragrunt.stack.hcl")
+	absPath, err := filepath.Abs(filepath.Join(stacksExampleDir, "non-prod/us-east-1/stateful-lambda-service/terragrunt.stack.hcl"))
 	require.NoError(t, err)
 
 	opts, err := options.NewTerragruntOptionsWithConfigPath(filepath.Dir(absPath))
@@ -44,19 +54,23 @@ func TestParseStackFile(t *testing.T) {
 
 	assert.Equal(t, absPath, sf.Path)
 	assert.Equal(t, filepath.Dir(absPath), sf.Dir)
-	assert.Len(t, sf.Units, 2)
+	assert.Len(t, sf.Units, 3)
 
-	assert.Equal(t, "vpc", sf.Units[0].Name)
-	assert.Equal(t, "./modules/vpc", sf.Units[0].Source)
-	assert.Equal(t, "vpc", sf.Units[0].Path)
+	assert.Equal(t, "lambda_service", sf.Units[0].Name)
+	assert.Equal(t, "../../../_units/js-lambda-stateful-service", sf.Units[0].Source)
+	assert.Equal(t, "service", sf.Units[0].Path)
 
-	assert.Equal(t, "rds", sf.Units[1].Name)
-	assert.Equal(t, "./modules/rds", sf.Units[1].Source)
-	assert.Equal(t, "rds", sf.Units[1].Path)
+	assert.Equal(t, "db", sf.Units[1].Name)
+	assert.Equal(t, "../../../_units/dynamodb-table", sf.Units[1].Source)
+	assert.Equal(t, "db", sf.Units[1].Path)
+
+	assert.Equal(t, "role", sf.Units[2].Name)
+	assert.Equal(t, "../../../_units/lambda-iam-role-to-dynamodb", sf.Units[2].Source)
+	assert.Equal(t, "roles/lambda-iam-role-to-dynamodb", sf.Units[2].Path)
 }
 
 func TestGenerateStack(t *testing.T) {
-	absPath, err := filepath.Abs("test_examples/stacks/terragrunt.stack.hcl")
+	absPath, err := filepath.Abs(filepath.Join(stacksExampleDir, "non-prod/us-east-1/stateful-lambda-service/terragrunt.stack.hcl"))
 	require.NoError(t, err)
 
 	opts, err := options.NewTerragruntOptionsWithConfigPath(filepath.Dir(absPath))
@@ -68,18 +82,22 @@ func TestGenerateStack(t *testing.T) {
 	err = generateStack(sf, "")
 	require.NoError(t, err)
 	defer cleanupStacks(map[string]string{
-		filepath.Join(sf.Dir, StackDir, "vpc"): sf.Dir,
+		filepath.Join(sf.Dir, StackDir, "service"): sf.Dir,
 	})
 
-	// Verify generated files exist
-	vpcHcl := filepath.Join(sf.Dir, StackDir, "vpc", "terragrunt.hcl")
-	rdsHcl := filepath.Join(sf.Dir, StackDir, "rds", "terragrunt.hcl")
+	// Verify generated files exist for all three units
+	serviceHcl := filepath.Join(sf.Dir, StackDir, "service", "terragrunt.hcl")
+	dbHcl := filepath.Join(sf.Dir, StackDir, "db", "terragrunt.hcl")
+	roleHcl := filepath.Join(sf.Dir, StackDir, "roles", "lambda-iam-role-to-dynamodb", "terragrunt.hcl")
 
-	_, err = os.Stat(vpcHcl)
-	assert.NoError(t, err, "vpc terragrunt.hcl should exist")
+	_, err = os.Stat(serviceHcl)
+	assert.NoError(t, err, "service terragrunt.hcl should exist")
 
-	_, err = os.Stat(rdsHcl)
-	assert.NoError(t, err, "rds terragrunt.hcl should exist")
+	_, err = os.Stat(dbHcl)
+	assert.NoError(t, err, "db terragrunt.hcl should exist")
+
+	_, err = os.Stat(roleHcl)
+	assert.NoError(t, err, "role terragrunt.hcl should exist")
 }
 
 func TestNormalizeStackPath(t *testing.T) {
@@ -87,10 +105,10 @@ func TestNormalizeStackPath(t *testing.T) {
 		input    string
 		expected string
 	}{
-		{"stacks/.terragrunt-stack/vpc", "stacks/vpc"},
-		{"stacks/.terragrunt-stack/rds", "stacks/rds"},
-		{".terragrunt-stack/vpc", "vpc"},
-		{"no-stack-segment/vpc", "no-stack-segment/vpc"},
+		{"non-prod/us-east-1/stateful-lambda-service/.terragrunt-stack/service", "non-prod/us-east-1/stateful-lambda-service/service"},
+		{"non-prod/us-east-1/stateful-lambda-service/.terragrunt-stack/db", "non-prod/us-east-1/stateful-lambda-service/db"},
+		{".terragrunt-stack/service", "service"},
+		{"no-stack-segment/service", "no-stack-segment/service"},
 		{"a/.terragrunt-stack/b/.terragrunt-stack/c", "a/b/c"},
 	}
 
@@ -172,7 +190,7 @@ func TestSplitGetterSuffix(t *testing.T) {
 func TestStacksParseIntegration(t *testing.T) {
 	resetForRun()
 
-	absPath, err := filepath.Abs("test_examples/stacks")
+	absPath, err := filepath.Abs(stacksExampleDir)
 	require.NoError(t, err)
 
 	// Parse with stacks enabled
@@ -187,38 +205,44 @@ func TestStacksParseIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, atlantisConfig)
 
-	// Should discover: standalone/terragrunt.hcl + stack-generated vpc and rds
-	// The modules/ dir has terragrunt.hcl files too, so they'll be discovered
 	projectDirs := make([]string, 0, len(atlantisConfig.Projects))
 	for _, p := range atlantisConfig.Projects {
 		projectDirs = append(projectDirs, p.Dir)
 	}
 
 	// Stack-generated units should be present with normalized paths (no .terragrunt-stack/)
-	assert.Contains(t, projectDirs, "vpc")
-	assert.Contains(t, projectDirs, "rds")
-	// Standalone project
-	assert.Contains(t, projectDirs, "standalone")
+	// non-prod stack units
+	assert.Contains(t, projectDirs, "non-prod/us-east-1/stateful-lambda-service/service")
+	assert.Contains(t, projectDirs, "non-prod/us-east-1/stateful-lambda-service/db")
+	assert.Contains(t, projectDirs, "non-prod/us-east-1/stateful-lambda-service/roles/lambda-iam-role-to-dynamodb")
+	// prod stack units
+	assert.Contains(t, projectDirs, "prod/us-east-1/stateful-lambda-service/service")
+	assert.Contains(t, projectDirs, "prod/us-east-1/stateful-lambda-service/db")
+	assert.Contains(t, projectDirs, "prod/us-east-1/stateful-lambda-service/roles/lambda-iam-role-to-dynamodb")
 
-	// Verify .terragrunt-stack dir was cleaned up
-	stackDir := filepath.Join(absPath, StackDir)
-	_, err = os.Stat(stackDir)
+	// Verify .terragrunt-stack dirs were cleaned up
+	nonProdStackDir := filepath.Join(absPath, "non-prod/us-east-1/stateful-lambda-service", StackDir)
+	_, err = os.Stat(nonProdStackDir)
+	assert.True(t, os.IsNotExist(err), ".terragrunt-stack should be cleaned up after Parse()")
+
+	prodStackDir := filepath.Join(absPath, "prod/us-east-1/stateful-lambda-service", StackDir)
+	_, err = os.Stat(prodStackDir)
 	assert.True(t, os.IsNotExist(err), ".terragrunt-stack should be cleaned up after Parse()")
 }
 
 func TestStacksDisabledFiltersStackPaths(t *testing.T) {
 	resetForRun()
 
-	absPath, err := filepath.Abs("test_examples/stacks")
+	absPath, err := filepath.Abs(stacksExampleDir)
 	require.NoError(t, err)
 
 	// Pre-create a .terragrunt-stack dir to test filtering
-	stackDir := filepath.Join(absPath, StackDir, "leftover")
+	stackDir := filepath.Join(absPath, "non-prod/us-east-1/stateful-lambda-service", StackDir, "leftover")
 	err = os.MkdirAll(stackDir, 0755)
 	require.NoError(t, err)
 	err = os.WriteFile(filepath.Join(stackDir, "terragrunt.hcl"), []byte(`terraform { source = "foo" }`), 0644)
 	require.NoError(t, err)
-	defer os.RemoveAll(filepath.Join(absPath, StackDir))
+	defer os.RemoveAll(filepath.Join(absPath, "non-prod/us-east-1/stateful-lambda-service", StackDir))
 
 	// Parse with stacks DISABLED
 	getDependenciesCache = newGetDependenciesCache()
