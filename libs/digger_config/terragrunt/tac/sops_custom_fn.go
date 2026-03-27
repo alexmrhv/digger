@@ -1,9 +1,11 @@
 package tac
 
 import (
+	"log/slog"
+
 	"github.com/gruntwork-io/go-commons/errors"
-	"github.com/gruntwork-io/terragrunt/config"
-	"github.com/gruntwork-io/terragrunt/options"
+	"github.com/gruntwork-io/terragrunt/pkg/config"
+	"github.com/gruntwork-io/terragrunt/pkg/options"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 )
@@ -12,7 +14,7 @@ func ctySliceToStringSlice(args []cty.Value) ([]string, error) {
 	var out []string
 	for _, arg := range args {
 		if arg.Type() != cty.String {
-			return nil, errors.WithStackTrace(config.InvalidParameterType{Expected: "string", Actual: arg.Type().FriendlyName()})
+			return nil, errors.WithStackTrace(InvalidParameterType{Expected: "string", Actual: arg.Type().FriendlyName()})
 		}
 		out = append(out, arg.AsString())
 	}
@@ -42,11 +44,11 @@ func wrapStringSliceToStringAsFuncImpl(
 }
 
 func NoopSopsDecryptFile(params []string, trackInclude *config.TrackInclude, terragruntOptions *options.TerragruntOptions) (string, error) {
-	terragruntOptions.Logger.Debugf("SOPS decryption function has been replaced with a no-op version. This is to ensure that generation of projects is successful.")
+	slog.Debug("SOPS decryption function has been replaced with a no-op version. This is to ensure that generation of projects is successful.")
 	return "{}", nil
 }
 
 func NoopGetEnv(params []string, trackInclude *config.TrackInclude, terragruntOptions *options.TerragruntOptions) (string, error) {
-	terragruntOptions.Logger.Debugf("get_env function has been replaced with a no-op version. This is to ensure that generation of projects is successful.")
+	slog.Debug("get_env function has been replaced with a no-op version. This is to ensure that generation of projects is successful.")
 	return "", nil
 }

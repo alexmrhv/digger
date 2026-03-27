@@ -2,13 +2,13 @@ package tac
 
 import (
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 
 	"github.com/gruntwork-io/go-commons/errors"
-	"github.com/gruntwork-io/terragrunt/config"
-	"github.com/gruntwork-io/terragrunt/options"
-	"github.com/gruntwork-io/terragrunt/util"
+	"github.com/gruntwork-io/terragrunt/pkg/config"
+	"github.com/gruntwork-io/terragrunt/pkg/options"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
@@ -17,19 +17,32 @@ import (
 )
 
 const (
-	// A consistent error message for multiple catalog block in terragrunt config (which is currently not supported)
 	multipleBlockDetailFmt = "Terragrunt currently does not support multiple %[1]s blocks in a single config. Consolidate to a single %[1]s block."
 )
 
 const (
-	// A consistent detail message for all "not a valid identifier" diagnostics. This is exactly the same as that returned
-	// by terraform.
 	badIdentifierDetail = "A name must start with a letter and may contain only letters, digits, underscores, and dashes."
 )
 
+// maxIter is the maximum number of iterations for evaluating locals
+const maxIter = 1000
+
+// MaxIterError is returned when locals evaluation exceeds maximum iterations
+type MaxIterError struct{}
+
+func (err MaxIterError) Error() string {
+	return "maximum iterations exceeded while evaluating locals"
+}
+
+// CouldNotEvaluateAllLocalsError is returned when not all locals could be evaluated
+type CouldNotEvaluateAllLocalsError struct{}
+
+func (err CouldNotEvaluateAllLocalsError) Error() string {
+	return "could not evaluate all locals"
+}
+
 // getLocalName takes a variable reference encoded as a HCL tree traversal that is rooted at the name `local` and
-// returns the underlying variable lookup on the local map. If it is not a local name lookup, this will return empty
-// string.
+// returns the underlying variable lookup on the local map.
 func getLocalName(traversal hcl.Traversal) string {
 	if traversal.IsRelative() {
 		return ""
@@ -45,31 +58,22 @@ func getLocalName(traversal hcl.Traversal) string {
 		case hcl.TraverseAttr:
 			return rel.Name
 		default:
-			// This means that it is either an operation directly on the locals block, or is an unsupported action (e.g
-			// a splat or lookup). Either way, there is no local name.
 			continue
 		}
 	}
 	return ""
 }
 
-// canEvaluateLocals determines if the local expression can be evaluated. An expression can be evaluated if one of the
-// following is true:
-// - It has no references to other locals.
-// - It has references to other locals that have already been evaluated.
-// Note that the second return value is a human friendly reason for why the expression can not be evaluated, and is
-// useful for error reporting.
+// canEvaluateLocals determines if the local expression can be evaluated.
 func canEvaluateLocals(expression hcl.Expression,
 	evaluatedLocals map[string]cty.Value,
 ) (bool, string) {
 	vars := expression.Variables()
 	if len(vars) == 0 {
-		// If there are no local variable references, we can evaluate this expression.
 		return true, ""
 	}
 
 	for _, var_ := range vars {
-		// This should never happen, but if it does, we can't evaluate this expression.
 		if var_.IsRelative() {
 			reason := "You've reached an impossible condition and is almost certainly a bug in terragrunt. Please open an issue at github.com/gruntwork-io/terragrunt with this message and the contents of your terragrunt.hcl file that caused this."
 			return false, reason
@@ -77,12 +81,10 @@ func canEvaluateLocals(expression hcl.Expression,
 
 		rootName := var_.RootName()
 
-		// If the variable is `include`, then we can evaluate it now
 		if rootName == "include" {
 			continue
 		}
 
-		// We can't evaluate any variable other than `local`
 		if rootName != "local" {
 			reason := fmt.Sprintf(
 				"Can't evaluate expression at %s: you can only reference other local variables here, but it looks like you're referencing something else (%s is not defined)",
@@ -92,7 +94,6 @@ func canEvaluateLocals(expression hcl.Expression,
 			return false, reason
 		}
 
-		// If we can't get any local name, we can't evaluate it.
 		localName := getLocalName(var_)
 		if localName == "" {
 			reason := fmt.Sprintf(
@@ -102,7 +103,6 @@ func canEvaluateLocals(expression hcl.Expression,
 			return false, reason
 		}
 
-		// If the referenced local isn't evaluated, we can't evaluate this expression.
 		_, hasEvaluated := evaluatedLocals[localName]
 		if !hasEvaluated {
 			reason := fmt.Sprintf(
@@ -114,15 +114,9 @@ func canEvaluateLocals(expression hcl.Expression,
 		}
 	}
 
-	// If we made it this far, this means all the variables referenced are accounted for and we can evaluate this
-	// expression.
 	return true, ""
 }
 
-// gnerateTypeFromValuesMap takes a values map and returns an object type that has the same number of fields, but
-// bound to each type of the underlying evaluated expression. This is the only way the HCL decoder will be happy, as
-// object type is the only map type that allows different types for each attribute (cty.Map requires all attributes to
-// have the same type.
 func generateTypeFromValuesMap(valMap map[string]cty.Value) cty.Type {
 	outType := map[string]cty.Type{}
 	for k, v := range valMap {
@@ -131,7 +125,6 @@ func generateTypeFromValuesMap(valMap map[string]cty.Value) cty.Type {
 	return cty.Object(outType)
 }
 
-// convertValuesMapToCtyVal takes a map of name - cty.Value pairs and converts to a single cty.Value object.
 func convertValuesMapToCtyVal(valMap map[string]cty.Value) (cty.Value, error) {
 	valMapAsCty := cty.NilVal
 	if len(valMap) > 0 {
@@ -144,26 +137,39 @@ func convertValuesMapToCtyVal(valMap map[string]cty.Value) (cty.Value, error) {
 	return valMapAsCty, nil
 }
 
-// attemptEvaluateLocals attempts to evaluate the locals block given the map of already evaluated locals, replacing
-// references to locals with the previously evaluated values. This will return:
-// - the list of remaining locals that were unevaluated in this attempt
-// - the updated map of evaluated locals after this attempt
-// - whether or not any locals were evaluated in this attempt
-// - any errors from the evaluation
+// slogDiagnosticWriter implements hcl.DiagnosticWriter by writing to slog
+type slogDiagnosticWriter struct {
+	writer io.Writer
+}
+
+func (w *slogDiagnosticWriter) WriteDiagnostic(diag *hcl.Diagnostic) error {
+	slog.Error("HCL diagnostic", "summary", diag.Summary, "detail", diag.Detail)
+	return nil
+}
+
+func (w *slogDiagnosticWriter) WriteDiagnostics(diags hcl.Diagnostics) error {
+	for _, diag := range diags {
+		w.WriteDiagnostic(diag)
+	}
+	return nil
+}
+
+func getDiagnosticsWriter(_ *hclparse.Parser) hcl.DiagnosticWriter {
+	return &slogDiagnosticWriter{}
+}
+
 func attemptEvaluateLocals(
 	terragruntOptions *options.TerragruntOptions,
 	filename string,
-	locals []*config.Local,
+	locals []*Local,
 	evaluatedLocals map[string]cty.Value,
-	contextExtensions *config.EvalContextExtensions,
+	contextExtensions *EvalContextExtensions,
 	diagsWriter hcl.DiagnosticWriter,
-) (unevaluatedLocals []*config.Local, newEvaluatedLocals map[string]cty.Value, evaluated bool, err error) {
-	// The HCL2 parser and especially cty conversions will panic in many types of errors, so we have to recover from
-	// those panics here and convert them to normal errors
+) (unevaluatedLocals []*Local, newEvaluatedLocals map[string]cty.Value, evaluated bool, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = errors.WithStackTrace(
-				config.PanicWhileParsingConfig{
+				PanicWhileParsingConfig{
 					RecoveredValue: recovered,
 					ConfigFile:     filename,
 				},
@@ -173,24 +179,23 @@ func attemptEvaluateLocals(
 
 	localsAsCtyVal, err := convertValuesMapToCtyVal(evaluatedLocals)
 	if err != nil {
-		terragruntOptions.Logger.Errorf("Could not convert evaluated locals to the execution context to evaluate additional locals in file %s", filename)
+		slog.Error("Could not convert evaluated locals to the execution context", "filename", filename)
 		return nil, evaluatedLocals, false, err
 	}
 	contextExtensions.Locals = &localsAsCtyVal
 
 	evalCtx, err := CreateTerragruntEvalContext(*contextExtensions, filename, terragruntOptions)
 	if err != nil {
-		terragruntOptions.Logger.Errorf("Could not convert include to the execution context to evaluate additional locals in file %s", filename)
+		slog.Error("Could not convert include to the execution context", "filename", filename)
 		return nil, evaluatedLocals, false, err
 	}
 
 	evalCtx.Functions[config.FuncNameSopsDecryptFile] = wrapStringSliceToStringAsFuncImpl(NoopSopsDecryptFile, contextExtensions.TrackInclude, terragruntOptions)
 	evalCtx.Functions[config.FuncNameGetEnv] = wrapStringSliceToStringAsFuncImpl(NoopGetEnv, contextExtensions.TrackInclude, terragruntOptions)
 
-	// Track the locals that were evaluated for logging purposes
 	newlyEvaluatedLocalNames := []string{}
 
-	unevaluatedLocals = []*config.Local{}
+	unevaluatedLocals = []*Local{}
 	evaluated = false
 	newEvaluatedLocals = map[string]cty.Value{}
 	for key, val := range evaluatedLocals {
@@ -215,25 +220,21 @@ func attemptEvaluateLocals(
 		}
 	}
 
-	terragruntOptions.Logger.Debugf(
-		"Evaluated %d locals (remaining %d): %s",
-		len(newlyEvaluatedLocalNames),
-		len(unevaluatedLocals),
-		strings.Join(newlyEvaluatedLocalNames, ", "),
+	slog.Debug("Evaluated locals",
+		"evaluated", len(newlyEvaluatedLocalNames),
+		"remaining", len(unevaluatedLocals),
+		"names", strings.Join(newlyEvaluatedLocalNames, ", "),
 	)
 	return unevaluatedLocals, newEvaluatedLocals, evaluated, nil
 }
 
-// decodeLocalsBlock loads the block into name expression pairs to assist with evaluation of the locals prior to
-// evaluating the whole config. Note that this is exactly the same as
-// terraform/configs/named_values.go:decodeLocalsBlock
-func decodeLocalsBlock(localsBlock *hcl.Block) ([]*config.Local, hcl.Diagnostics) {
+func decodeLocalsBlock(localsBlock *hcl.Block) ([]*Local, hcl.Diagnostics) {
 	attrs, diags := localsBlock.Body.JustAttributes()
 	if len(attrs) == 0 {
 		return nil, diags
 	}
 
-	locals := make([]*config.Local, 0, len(attrs))
+	locals := make([]*Local, 0, len(attrs))
 	for name, attr := range attrs {
 		if !hclsyntax.ValidIdentifier(name) {
 			diags = append(diags, &hcl.Diagnostic{
@@ -244,7 +245,7 @@ func decodeLocalsBlock(localsBlock *hcl.Block) ([]*config.Local, hcl.Diagnostics
 			})
 		}
 
-		locals = append(locals, &config.Local{
+		locals = append(locals, &Local{
 			Name: name,
 			Expr: attr.Expr,
 		})
@@ -252,14 +253,12 @@ func decodeLocalsBlock(localsBlock *hcl.Block) ([]*config.Local, hcl.Diagnostics
 	return locals, diags
 }
 
-// getBlock takes a parsed HCL file and extracts a reference to the `name` block, if there are defined.
 func getBlock(hclFile *hcl.File, name string, isMultipleAllowed bool) ([]*hcl.Block, hcl.Diagnostics) {
 	catalogSchema := &hcl.BodySchema{
 		Blocks: []hcl.BlockHeaderSchema{
 			{Type: name},
 		},
 	}
-	// We use PartialContent here, because we are only interested in parsing out the catalog block.
 	parsed, _, diags := hclFile.Body.PartialContent(catalogSchema)
 	extractedBlocks := []*hcl.Block{}
 	for _, block := range parsed.Blocks {
@@ -280,22 +279,14 @@ func getBlock(hclFile *hcl.File, name string, isMultipleAllowed bool) ([]*hcl.Bl
 	return extractedBlocks, diags
 }
 
-// evaluateLocalsBlock is a routine to evaluate the locals block in a way to allow references to other locals. This
-// will:
-//   - Extract a reference to the locals block from the parsed file
-//   - Continuously evaluate the block until all references are evaluated, defering evaluation of anything that references
-//     other locals until those references are evaluated.
-//
-// This returns a map of the local names to the evaluated expressions (represented as `cty.Value` objects). This will
-// error if there are remaining unevaluated locals after all references that can be evaluated has been evaluated.
 func evaluateLocalsBlock(
 	terragruntOptions *options.TerragruntOptions,
 	parser *hclparse.Parser,
 	hclFile *hcl.File,
 	filename string,
-	contextExtensions *config.EvalContextExtensions,
+	contextExtensions *EvalContextExtensions,
 ) (map[string]cty.Value, error) {
-	diagsWriter := util.GetDiagnosticsWriter(terragruntOptions.Logger, parser)
+	diagsWriter := getDiagnosticsWriter(parser)
 
 	localsBlock, diags := getBlock(hclFile, "locals", false)
 	if diags.HasErrors() {
@@ -306,16 +297,15 @@ func evaluateLocalsBlock(
 		return nil, errors.WithStackTrace(diags)
 	}
 	if len(localsBlock) == 0 {
-		// No locals block referenced in the file
-		terragruntOptions.Logger.Debugf("Did not find any locals block: skipping evaluation.")
+		slog.Debug("Did not find any locals block: skipping evaluation.")
 		return nil, nil
 	}
 
-	terragruntOptions.Logger.Debugf("Found locals block: evaluating the expressions.")
+	slog.Debug("Found locals block: evaluating the expressions.")
 
 	locals, diags := decodeLocalsBlock(localsBlock[0])
 	if diags.HasErrors() {
-		terragruntOptions.Logger.Errorf("Encountered error while decoding locals block into name expression pairs.")
+		slog.Error("Encountered error while decoding locals block into name expression pairs.")
 		err := diagsWriter.WriteDiagnostics(diags)
 		if err != nil {
 			return nil, errors.WithStackTrace(err)
@@ -323,15 +313,11 @@ func evaluateLocalsBlock(
 		return nil, errors.WithStackTrace(diags)
 	}
 
-	// Continuously attempt to evaluate the locals until there are no more locals to evaluate, or we can't evaluate
-	// further.
 	evaluatedLocals := map[string]cty.Value{}
 	evaluated := true
 	for iterations := 0; len(locals) > 0 && evaluated; iterations++ {
-		if iterations > config.MaxIter {
-			// Reached maximum supported iterations, which is most likely an infinite loop bug so cut the iteration
-			// short an return an error.
-			return nil, errors.WithStackTrace(config.MaxIterError{})
+		if iterations > maxIter {
+			return nil, errors.WithStackTrace(MaxIterError{})
 		}
 
 		var err error
@@ -344,26 +330,22 @@ func evaluateLocalsBlock(
 			diagsWriter,
 		)
 		if err != nil {
-			terragruntOptions.Logger.Errorf("Encountered error while evaluating locals in file %s", filename)
+			slog.Error("Encountered error while evaluating locals", "filename", filename)
 			return nil, err
 		}
 	}
 	if len(locals) > 0 {
-		// This is an error because we couldn't evaluate all locals
-		terragruntOptions.Logger.Errorf("Not all locals could be evaluated:")
+		slog.Error("Not all locals could be evaluated")
 		for _, local := range locals {
 			_, reason := canEvaluateLocals(local.Expr, evaluatedLocals)
-			terragruntOptions.Logger.Errorf("\t- %s [REASON: %s]", local.Name, reason)
+			slog.Error("unevaluated local", "name", local.Name, "reason", reason)
 		}
-		return nil, errors.WithStackTrace(config.CouldNotEvaluateAllLocalsError{})
+		return nil, errors.WithStackTrace(CouldNotEvaluateAllLocalsError{})
 	}
 
 	return evaluatedLocals, nil
 }
 
-// getTrackInclude converts the terragrunt include blocks into TrackInclude structs that differentiate between an
-// included config in the current parsing context, and an included config that was passed through from a previous
-// parsing context.
 func getTrackInclude(
 	terragruntIncludeList []config.IncludeConfig,
 	includeFromChild *config.IncludeConfig,
@@ -380,23 +362,19 @@ func getTrackInclude(
 	var trackInc config.TrackInclude
 	switch {
 	case hasInclude && includeFromChild != nil:
-		// tgInc appears in a parent that is already included, which means a nested include block. This is not
-		// something we currently support.
-		err := errors.WithStackTrace(config.TooManyLevelsOfInheritance{
+		err := errors.WithStackTrace(config.TooManyLevelsOfInheritanceError{
 			ConfigPath:             terragruntOptions.TerragruntConfigPath,
 			FirstLevelIncludePath:  includeFromChild.Path,
 			SecondLevelIncludePath: strings.Join(includedPaths, ","),
 		})
 		return nil, err
 	case hasInclude && includeFromChild == nil:
-		// Current parsing context where there is no included config already loaded.
 		trackInc = config.TrackInclude{
 			CurrentList: terragruntIncludeList,
 			CurrentMap:  terragruntIncludeMap,
 			Original:    nil,
 		}
 	case !hasInclude:
-		// Parsing context where there is an included config already loaded.
 		trackInc = config.TrackInclude{
 			CurrentList: terragruntIncludeList,
 			CurrentMap:  terragruntIncludeMap,
@@ -406,10 +384,6 @@ func getTrackInclude(
 	return &trackInc, nil
 }
 
-// This decodes only the `include` blocks of a terragrunt config, so its value can be used while decoding the rest of
-// the config.
-// For consistency, `include` in the call to `decodeHcl` is always assumed to be nil. Either it really is nil (parsing
-// the child config), or it shouldn't be used anyway (the parent config shouldn't have an include block).
 func decodeAsTerragruntInclude(
 	file *hcl.File,
 	filename string,
@@ -430,15 +404,21 @@ func DecodeBaseBlocks(
 	filename string,
 	includeFromChild *config.IncludeConfig,
 	decodeList []config.PartialDecodeSectionType,
-) (*config.EvalContextExtensions, error) {
-	contextExtensions := &config.EvalContextExtensions{PartialParseDecodeList: decodeList}
+) (*EvalContextExtensions, error) {
+	contextExtensions := &EvalContextExtensions{PartialParseDecodeList: decodeList}
 
-	evalContext, err := CreateTerragruntEvalContext(*contextExtensions, filename, terragruntOptions)
+	// When evaluating an included config, use the child's path for eval context
+	// so that functions like find_in_parent_folders search from the child's directory,
+	// matching real terragrunt behavior.
+	evalContextFilename := filename
+	if includeFromChild != nil && terragruntOptions.TerragruntConfigPath != "" {
+		evalContextFilename = terragruntOptions.TerragruntConfigPath
+	}
+	evalContext, err := CreateTerragruntEvalContext(*contextExtensions, evalContextFilename, terragruntOptions)
 	if err != nil {
 		return nil, err
 	}
 
-	// Decode just the `include` and `import` blocks, and verify that it's allowed here
 	terragruntIncludeList, err := decodeAsTerragruntInclude(
 		hclFile,
 		filename,
@@ -454,13 +434,11 @@ func DecodeBaseBlocks(
 		return nil, err
 	}
 
-	// Evaluate all the expressions in the locals block separately and generate the variables list to use in the
-	// evaluation context.
 	locals, err := evaluateLocalsBlock(
 		terragruntOptions,
 		parser,
 		hclFile,
-		filename,
+		evalContextFilename,
 		contextExtensions,
 	)
 	if err != nil {

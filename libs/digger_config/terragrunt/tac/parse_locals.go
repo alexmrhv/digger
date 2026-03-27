@@ -5,16 +5,16 @@ package tac
 // parses the `locals` blocks and evaluates their contents.
 
 import (
+	"os"
+	"path/filepath"
+
 	"github.com/gruntwork-io/go-commons/errors"
-	"github.com/gruntwork-io/terragrunt/config"
-	"github.com/gruntwork-io/terragrunt/options"
-	"github.com/gruntwork-io/terragrunt/util"
+	"github.com/gruntwork-io/terragrunt/pkg/config"
+	"github.com/gruntwork-io/terragrunt/pkg/options"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
 	"github.com/zclconf/go-cty/cty"
 	"log/slog"
-
-	"path/filepath"
 )
 
 // ResolvedLocals are the parsed result of local values this module cares about
@@ -48,7 +48,7 @@ func parseHcl(parser *hclparse.Parser, hcl string, filename string) (file *hcl.F
 	// those panics here and convert them to normal errors
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = errors.WithStackTrace(config.PanicWhileParsingConfig{RecoveredValue: recovered, ConfigFile: filename})
+			err = errors.WithStackTrace(PanicWhileParsingConfig{RecoveredValue: recovered, ConfigFile: filename})
 		}
 	}()
 
@@ -102,10 +102,11 @@ func mergeResolvedLocals(parent ResolvedLocals, child ResolvedLocals) ResolvedLo
 
 // Parses a given file, returning a map of all it's `local` values
 func parseLocals(path string, terragruntOptions *options.TerragruntOptions, includeFromChild *config.IncludeConfig) (ResolvedLocals, error) {
-	configString, err := util.ReadFileAsString(path)
+	configBytes, err := os.ReadFile(path)
 	if err != nil {
 		return ResolvedLocals{}, err
 	}
+	configString := string(configBytes)
 
 	//Parse the HCL string into an AST body
 	parser := hclparse.NewParser()
@@ -127,7 +128,11 @@ func parseLocals(path string, terragruntOptions *options.TerragruntOptions, incl
 	mergedParentLocals := ResolvedLocals{}
 	if trackInclude != nil && includeFromChild == nil {
 		for _, includeConfig := range trackInclude.CurrentList {
-			parentLocals, _ := parseLocals(includeConfig.Path, terragruntOptions, &includeConfig)
+			includePath := includeConfig.Path
+			if !filepath.IsAbs(includePath) {
+				includePath = filepath.Join(filepath.Dir(path), includePath)
+			}
+			parentLocals, _ := parseLocals(includePath, terragruntOptions, &includeConfig)
 			mergedParentLocals = mergeResolvedLocals(mergedParentLocals, parentLocals)
 		}
 	}

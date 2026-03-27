@@ -3,16 +3,18 @@ package tac
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+
 	"github.com/gruntwork-io/go-commons/errors"
-	"github.com/gruntwork-io/terragrunt/config"
-	"github.com/gruntwork-io/terragrunt/options"
-	"github.com/gruntwork-io/terragrunt/remote"
-	"github.com/gruntwork-io/terragrunt/util"
+	"github.com/gruntwork-io/terragrunt/pkg/config"
+	tglog "github.com/gruntwork-io/terragrunt/pkg/log"
+	"github.com/gruntwork-io/terragrunt/pkg/options"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
-	"path/filepath"
 )
 
 // terragruntDependencies is a struct that can be used to only decode the dependencies block.
@@ -64,7 +66,6 @@ type terragruntVersionConstraints struct {
 }
 
 type remoteStateConfigGenerate struct {
-	// We use cty instead of hcl, since we are using this type to convert an attr and not a block.
 	Path     string `cty:"path"`
 	IfExists string `cty:"if_exists"`
 }
@@ -80,13 +81,13 @@ type remoteStateConfigFile struct {
 
 func partialParseIncludedConfig(includedConfig *config.IncludeConfig, terragruntOptions *options.TerragruntOptions, decodeList []config.PartialDecodeSectionType) (*config.TerragruntConfig, error) {
 	if includedConfig.Path == "" {
-		return nil, errors.WithStackTrace(config.IncludedConfigMissingPath(terragruntOptions.TerragruntConfigPath))
+		return nil, errors.WithStackTrace(fmt.Errorf("include config missing path in %s", terragruntOptions.TerragruntConfigPath))
 	}
 
 	includePath := includedConfig.Path
 
 	if !filepath.IsAbs(includePath) {
-		includePath = util.JoinPath(filepath.Dir(terragruntOptions.TerragruntConfigPath), includePath)
+		includePath = filepath.Join(filepath.Dir(terragruntOptions.TerragruntConfigPath), includePath)
 	}
 
 	return PartialParseConfigFile(
@@ -109,8 +110,6 @@ func handleIncludePartial(
 		return nil, fmt.Errorf("You reached an impossible condition. This is most likely a bug in terragrunt. Please open an issue at github.com/gruntwork-io/terragrunt with this error message. Code: HANDLE_INCLUDE_PARTIAL_NIL_INCLUDE_CONFIG")
 	}
 
-	// We merge in the include blocks in reverse order here. The expectation is that the bottom most elements override
-	// those in earlier includes, so we need to merge bottom up instead of top down to ensure this.
 	includeList := trackInclude.CurrentList
 	baseConfig := config2
 	for i := len(includeList) - 1; i >= 0; i-- {
@@ -127,16 +126,16 @@ func handleIncludePartial(
 
 		switch mergeStrategy {
 		case config.NoMerge:
-			terragruntOptions.Logger.Debugf("[Partial] Included config %s has strategy no merge: not merging config in.", includeConfig.Path)
+			slog.Debug("[Partial] Included config has strategy no merge", "path", includeConfig.Path)
 		case config.ShallowMerge:
-			terragruntOptions.Logger.Debugf("[Partial] Included config %s has strategy shallow merge: merging config in (shallow).", includeConfig.Path)
-			if err := parsedIncludeConfig.Merge(baseConfig, terragruntOptions); err != nil {
+			slog.Debug("[Partial] Included config has strategy shallow merge", "path", includeConfig.Path)
+			if err := parsedIncludeConfig.Merge(tglog.Default(), baseConfig, terragruntOptions); err != nil {
 				return nil, err
 			}
 			baseConfig = parsedIncludeConfig
 		case config.DeepMerge:
-			terragruntOptions.Logger.Debugf("[Partial] Included config %s has strategy deep merge: merging config in (deep).", includeConfig.Path)
-			if err := parsedIncludeConfig.DeepMerge(baseConfig, terragruntOptions); err != nil {
+			slog.Debug("[Partial] Included config has strategy deep merge", "path", includeConfig.Path)
+			if err := parsedIncludeConfig.DeepMerge(tglog.Default(), baseConfig, terragruntOptions); err != nil {
 				return nil, err
 			}
 			baseConfig = parsedIncludeConfig
@@ -147,36 +146,74 @@ func handleIncludePartial(
 	return baseConfig, nil
 }
 
-// Convert the parsed config file remote state struct to the internal representation struct of remote state
-// configurations.
-func (remoteState *remoteStateConfigFile) toConfig() (*remote.RemoteState, error) {
-	remoteStateConfig, err := parseCtyValueToMap(remoteState.Config)
-	if err != nil {
-		return nil, err
+// sanitizeUnknownValues walks a cty.Value and replaces any unknown values
+// (e.g. from read_terragrunt_config returning cty.DynamicVal) with cty.NullVal
+// so the value can be JSON-marshaled.
+func sanitizeUnknownValues(val cty.Value) cty.Value {
+	if !val.IsKnown() {
+		return cty.NullVal(cty.DynamicPseudoType)
 	}
-
-	config := &remote.RemoteState{}
-	config.Backend = remoteState.Backend
-	if remoteState.Generate != nil {
-		config.Generate = &remote.RemoteStateGenerate{
-			Path:     remoteState.Generate.Path,
-			IfExists: remoteState.Generate.IfExists,
+	ty := val.Type()
+	if ty.IsObjectType() {
+		attrVals := map[string]cty.Value{}
+		for k, v := range val.AsValueMap() {
+			attrVals[k] = sanitizeUnknownValues(v)
 		}
+		if len(attrVals) == 0 {
+			return val
+		}
+		attrTypes := map[string]cty.Type{}
+		for k, v := range attrVals {
+			attrTypes[k] = v.Type()
+		}
+		return cty.ObjectVal(attrVals)
 	}
-	config.Config = remoteStateConfig
+	if ty.IsMapType() {
+		elemVals := map[string]cty.Value{}
+		for k, v := range val.AsValueMap() {
+			elemVals[k] = sanitizeUnknownValues(v)
+		}
+		if len(elemVals) == 0 {
+			return val
+		}
+		return cty.MapVal(elemVals)
+	}
+	if ty.IsListType() || ty.IsTupleType() || ty.IsSetType() {
+		if !val.CanIterateElements() || val.LengthInt() == 0 {
+			return val
+		}
+		var elems []cty.Value
+		for it := val.ElementIterator(); it.Next(); {
+			_, v := it.Element()
+			elems = append(elems, sanitizeUnknownValues(v))
+		}
+		if ty.IsListType() {
+			return cty.ListVal(elems)
+		}
+		if ty.IsTupleType() {
+			return cty.TupleVal(elems)
+		}
+		return cty.SetVal(elems)
+	}
+	return val
+}
 
-	if remoteState.DisableInit != nil {
-		config.DisableInit = *remoteState.DisableInit
-	}
-	if remoteState.DisableDependencyOptimization != nil {
-		config.DisableDependencyOptimization = *remoteState.DisableDependencyOptimization
+// This is a hacky workaround to convert a cty Value to a Go map[string]interface{}.
+func parseCtyValueToMap(value cty.Value) (map[string]interface{}, error) {
+	// Replace any unknown values (e.g. from read_terragrunt_config no-ops)
+	// with nulls so they can be serialized.
+	sanitized := sanitizeUnknownValues(value)
+	jsonBytes, err := ctyjson.Marshal(sanitized, cty.DynamicPseudoType)
+	if err != nil {
+		return nil, errors.WithStackTrace(err)
 	}
 
-	config.FillDefaults()
-	if err := config.Validate(); err != nil {
-		return nil, err
+	var ctyJsonOutput CtyJsonOutput
+	if err := json.Unmarshal(jsonBytes, &ctyJsonOutput); err != nil {
+		return nil, errors.WithStackTrace(err)
 	}
-	return config, err
+
+	return ctyJsonOutput.Value, nil
 }
 
 // terragruntRemoteState is a struct that can be used to only decode the remote_state blocks in the terragrunt config
@@ -200,8 +237,6 @@ func isEnabled(dependencyConfig config.Dependency) bool {
 	return *dependencyConfig.Enabled
 }
 
-// Convert the list of parsed Dependency blocks into a list of module dependencies. Each output block should
-// become a dependency of the current config, since that module has to be applied before we can read the output.
 func dependencyBlocksToModuleDependencies(decodedDependencyBlocks []config.Dependency) *config.ModuleDependencies {
 	if len(decodedDependencyBlocks) == 0 {
 		return nil
@@ -209,51 +244,15 @@ func dependencyBlocksToModuleDependencies(decodedDependencyBlocks []config.Depen
 
 	paths := []string{}
 	for _, decodedDependencyBlock := range decodedDependencyBlocks {
-		// skip dependency if is not enabled
 		if !isEnabled(decodedDependencyBlock) {
 			continue
 		}
-		paths = append(paths, decodedDependencyBlock.ConfigPath)
+		paths = append(paths, decodedDependencyBlock.ConfigPath.AsString())
 	}
 
 	return &config.ModuleDependencies{Paths: paths}
 }
 
-// This is a hacky workaround to convert a cty Value to a Go map[string]interface{}. cty does not support this directly
-// (https://github.com/hashicorp/hcl2/issues/108) and doing it with gocty.FromCtyValue is nearly impossible, as cty
-// requires you to specify all the output types and will error out when it hits interface{}. So, as an ugly workaround,
-// we convert the given value to JSON using cty's JSON library and then convert the JSON back to a
-// map[string]interface{} using the Go json library.
-func parseCtyValueToMap(value cty.Value) (map[string]interface{}, error) {
-	jsonBytes, err := ctyjson.Marshal(value, cty.DynamicPseudoType)
-	if err != nil {
-		return nil, errors.WithStackTrace(err)
-	}
-
-	var ctyJsonOutput config.CtyJsonOutput
-	if err := json.Unmarshal(jsonBytes, &ctyJsonOutput); err != nil {
-		return nil, errors.WithStackTrace(err)
-	}
-
-	return ctyJsonOutput.Value, nil
-}
-
-// PartialParseConfigString partially parses and decodes the provided string. Which blocks/attributes to decode is
-// controlled by the function parameter decodeList. These blocks/attributes are parsed and set on the output
-// TerragruntConfig. Valid values are:
-//   - DependenciesBlock: Parses the `dependencies` block in the config
-//   - DependencyBlock: Parses the `dependency` block in the config
-//   - TerraformBlock: Parses the `terraform` block in the config
-//   - TerragruntFlags: Parses the boolean flags `prevent_destroy` and `skip` in the config
-//   - TerragruntVersionConstraints: Parses the attributes related to constraining terragrunt and terraform versions in
-//     the config.
-//   - RemoteStateBlock: Parses the `remote_state` block in the config
-//
-// Note that the following blocks are always decoded:
-// - locals
-// - include
-// Note also that the following blocks are never decoded in a partial parse:
-// - inputs
 func PartialParseConfigString(
 	configString string,
 	terragruntOptions *options.TerragruntOptions,
@@ -261,15 +260,12 @@ func PartialParseConfigString(
 	filename string,
 	decodeList []config.PartialDecodeSectionType,
 ) (*config.TerragruntConfig, error) {
-	// Parse the HCL string into an AST body that can be decoded multiple times later without having to re-parse
 	parser := hclparse.NewParser()
 	file, err := parseHcl(parser, configString, filename)
 	if err != nil {
 		return nil, err
 	}
 
-	// Decode just the Base blocks. See the function docs for DecodeBaseBlocks for more info on what base blocks are.
-	// Initialize evaluation context extensions from base blocks.
 	contextExtensions, err := DecodeBaseBlocks(terragruntOptions, parser, file, filename, includeFromChild, decodeList)
 	if err != nil {
 		return nil, err
@@ -291,19 +287,15 @@ func PartialParseConfigString(
 		return nil, err
 	}
 
-	// Now loop through each requested block / component to decode from the terragrunt config, decode them, and merge
-	// them into the output TerragruntConfig struct.
 	for _, decode := range decodeList {
 		switch decode {
 		case config.DependenciesBlock:
 			decoded := terragruntDependencies{}
 			err := decodeHcl(file, filename, &decoded, evalContext)
 			if err != nil {
-				return nil, err
-			}
-
-			// If we already decoded some dependencies, merge them in. Otherwise, set as the new list.
-			if output.Dependencies != nil {
+				// Non-fatal: blocks may contain unknown values from read_terragrunt_config etc.
+				slog.Debug("Skipping DependenciesBlock decode due to unknown values", "file", filename, "error", err)
+			} else if output.Dependencies != nil {
 				output.Dependencies.Merge(decoded.Dependencies)
 			} else {
 				output.Dependencies = decoded.Dependencies
@@ -313,17 +305,17 @@ func PartialParseConfigString(
 			decoded := terragruntTerraform{}
 			err := decodeHcl(file, filename, &decoded, evalContext)
 			if err != nil {
-				return nil, err
+				slog.Debug("Skipping TerraformBlock decode due to unknown values", "file", filename, "error", err)
+			} else {
+				output.Terraform = decoded.Terraform
 			}
-			output.Terraform = decoded.Terraform
 
 		case config.TerraformSource:
 			decoded := terragruntTerraformSource{}
 			err := decodeHcl(file, filename, &decoded, evalContext)
 			if err != nil {
-				return nil, err
-			}
-			if decoded.Terraform != nil {
+				slog.Debug("Skipping TerraformSource decode due to unknown values", "file", filename, "error", err)
+			} else if decoded.Terraform != nil {
 				output.Terraform = &config.TerraformConfig{Source: decoded.Terraform.Source}
 			}
 
@@ -331,17 +323,16 @@ func PartialParseConfigString(
 			decoded := terragruntDependency{}
 			err := decodeHcl(file, filename, &decoded, evalContext)
 			if err != nil {
-				return nil, err
-			}
-			output.TerragruntDependencies = decoded.Dependencies
-
-			// Convert dependency blocks into module depenency lists. If we already decoded some dependencies,
-			// merge them in. Otherwise, set as the new list.
-			dependencies := dependencyBlocksToModuleDependencies(decoded.Dependencies)
-			if output.Dependencies != nil {
-				output.Dependencies.Merge(dependencies)
+				slog.Debug("Skipping DependencyBlock decode due to unknown values", "file", filename, "error", err)
 			} else {
-				output.Dependencies = dependencies
+				output.TerragruntDependencies = decoded.Dependencies
+
+				dependencies := dependencyBlocksToModuleDependencies(decoded.Dependencies)
+				if output.Dependencies != nil {
+					output.Dependencies.Merge(dependencies)
+				} else {
+					output.Dependencies = dependencies
+				}
 			}
 
 		case config.TerragruntFlags:
@@ -353,9 +344,7 @@ func PartialParseConfigString(
 			if decoded.PreventDestroy != nil {
 				output.PreventDestroy = decoded.PreventDestroy
 			}
-			if decoded.Skip != nil {
-				output.Skip = *decoded.Skip
-			}
+			// Skip field removed in terragrunt v0.99.4
 			if decoded.IamRole != nil {
 				output.IamRole = *decoded.IamRole
 			}
@@ -377,38 +366,28 @@ func PartialParseConfigString(
 			}
 
 		case config.RemoteStateBlock:
-			decoded := terragruntRemoteState{}
-			err := decodeHcl(file, filename, &decoded, evalContext)
-			if err != nil {
-				return nil, err
-			}
-			if decoded.RemoteState != nil {
-				remoteState, err := decoded.RemoteState.toConfig()
-				if err != nil {
-					return nil, err
-				}
-				output.RemoteState = remoteState
-			}
+			// Skip remote state parsing - the types are now internal to terragrunt
+			// and digger does not use remote state information for project discovery
+			slog.Debug("Skipping RemoteStateBlock parsing - not needed for project discovery")
 
 		default:
 			return nil, InvalidPartialBlockName{decode}
 		}
 	}
 
-	// If this file includes another, parse and merge the partial blocks.  Otherwise just return this config.
+	// If this file includes another, parse and merge the partial blocks.
 	if len(contextExtensions.TrackInclude.CurrentList) > 0 {
-		config, err := handleIncludePartial(&output, contextExtensions.TrackInclude, terragruntOptions, decodeList)
+		cfg, err := handleIncludePartial(&output, contextExtensions.TrackInclude, terragruntOptions, decodeList)
 		if err != nil {
 			return nil, err
 		}
-		// Saving processed includes into configuration, direct assignment since nested includes aren't supported
-		config.ProcessedIncludes = contextExtensions.TrackInclude.CurrentMap
-		return config, nil
+		cfg.ProcessedIncludes = contextExtensions.TrackInclude.CurrentMap
+		return cfg, nil
 	}
 	return &output, nil
 }
 
-var terragruntConfigCache = config.NewTerragruntConfigCache()
+var terragruntConfigCache = NewTerragruntConfigCache()
 
 func TerragruntConfigFromPartialConfigString(
 	configString string,
@@ -419,21 +398,21 @@ func TerragruntConfigFromPartialConfigString(
 ) (*config.TerragruntConfig, error) {
 	if terragruntOptions.UsePartialParseConfigCache {
 		var cacheKey = fmt.Sprintf("%#v-%#v-%#v-%#v", filename, configString, includeFromChild, decodeList)
-		var config, found = terragruntConfigCache.Get(cacheKey)
+		var cfg, found = terragruntConfigCache.Get(cacheKey)
 
 		if !found {
-			terragruntOptions.Logger.Debugf("Cache miss for '%s' (partial parsing), decodeList: '%v'.", filename, decodeList)
+			slog.Debug("Cache miss for partial parsing", "filename", filename)
 			tgConfig, err := PartialParseConfigString(configString, terragruntOptions, includeFromChild, filename, decodeList)
 			if err != nil {
 				return nil, err
 			}
-			config = *tgConfig
-			terragruntConfigCache.Put(cacheKey, config)
+			cfg = *tgConfig
+			terragruntConfigCache.Put(cacheKey, cfg)
 		} else {
-			terragruntOptions.Logger.Debugf("Cache hit for '%s' (partial parsing), decodeList: '%v'.", filename, decodeList)
+			slog.Debug("Cache hit for partial parsing", "filename", filename)
 		}
 
-		return &config, nil
+		return &cfg, nil
 	} else {
 		return PartialParseConfigString(configString, terragruntOptions, includeFromChild, filename, decodeList)
 	}
@@ -445,15 +424,16 @@ func PartialParseConfigFile(
 	include *config.IncludeConfig,
 	decodeList []config.PartialDecodeSectionType,
 ) (*config.TerragruntConfig, error) {
-	configString, err := util.ReadFileAsString(filename)
+	configBytes, err := os.ReadFile(filename)
+	if err != nil {
+		return nil, err
+	}
+	configString := string(configBytes)
+
+	cfg, err := TerragruntConfigFromPartialConfigString(configString, terragruntOptions, include, filename, decodeList)
 	if err != nil {
 		return nil, err
 	}
 
-	config, err := TerragruntConfigFromPartialConfigString(configString, terragruntOptions, include, filename, decodeList)
-	if err != nil {
-		return nil, err
-	}
-
-	return config, nil
+	return cfg, nil
 }

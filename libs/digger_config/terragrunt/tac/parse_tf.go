@@ -2,9 +2,10 @@ package tac
 
 import (
 	"errors"
-	"github.com/gruntwork-io/terragrunt/util"
-	"github.com/hashicorp/terraform-config-inspect/tfconfig"
+	"path/filepath"
 	"strings"
+
+	"github.com/hashicorp/terraform-config-inspect/tfconfig"
 )
 
 var localModuleSourcePrefixes = []string{
@@ -24,8 +25,8 @@ func parseTerraformLocalModuleSource(path string) ([]string, error) {
 	var sourceMap = map[string]bool{}
 	for _, mc := range module.ModuleCalls {
 		if isLocalTerraformModuleSource(mc.Source) {
-			modulePath := util.JoinPath(path, mc.Source)
-			modulePathGlob := util.JoinPath(modulePath, "*.tf*")
+			modulePath := filepath.Join(path, mc.Source)
+			modulePathGlob := filepath.Join(modulePath, "*.tf*")
 
 			if _, exists := sourceMap[modulePathGlob]; exists {
 				continue

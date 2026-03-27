@@ -1,10 +1,11 @@
 package tac
 
 import (
+	"os"
+
 	"github.com/gruntwork-io/go-commons/errors"
-	"github.com/gruntwork-io/terragrunt/config"
-	"github.com/gruntwork-io/terragrunt/options"
-	"github.com/gruntwork-io/terragrunt/util"
+	"github.com/gruntwork-io/terragrunt/pkg/config"
+	"github.com/gruntwork-io/terragrunt/pkg/options"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/gohcl"
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -51,29 +52,18 @@ func updateBareIncludeBlock(file *hcl.File, filename string) ([]byte, bool, erro
 }
 
 // decodeHcl uses the HCL2 parser to decode the parsed HCL into the struct specified by out.
-// as an argument instead of generating it from terragruntOptions and extensions arguments.
-// Note that we take a two pass approach to support parsing include blocks without a label. Ideally we can parse include
-// blocks with and without labels in a single pass, but the HCL parser is fairly restrictive when it comes to parsing
-// blocks with labels, requiring the exact number of expected labels in the parsing step.  To handle this restriction,
-// we first see if there are any include blocks without any labels, and if there is, we modify it in the file object to
-// inject the label as "".
 func decodeHcl(
 	file *hcl.File,
 	filename string,
 	out interface{},
 	evalContext *hcl.EvalContext,
 ) (err error) {
-	// The HCL2 parser and especially cty conversions will panic in many types of errors, so we have to recover from
-	// those panics here and convert them to normal errors
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = errors.WithStackTrace(config.PanicWhileParsingConfig{RecoveredValue: recovered, ConfigFile: filename})
+			err = errors.WithStackTrace(PanicWhileParsingConfig{RecoveredValue: recovered, ConfigFile: filename})
 		}
 	}()
 
-	// Check if we need to update the file to l	abel any bare include blocks.
-	// Check if we need to update the file to label any bare include blocks.
-	// Excluding json because of https://github.com/transcend-io/terragrunt-atlantis-config/issues/244.
 	if filepath.Ext(filename) != ".json" {
 		updatedBytes, isUpdated, err := updateBareIncludeBlock(file, filename)
 		if err != nil {
@@ -81,9 +71,6 @@ func decodeHcl(
 			return err
 		}
 		if isUpdated {
-			// Code was updated, so we need to reparse the new updated contents. This is necessarily because the blocks
-			// returned by hclparse does not support editing, and so we have to go through hclwrite, which leads to a
-			// different AST representation.
 			file, err = parseHcl(hclparse.NewParser(), string(updatedBytes), filename)
 			if err != nil {
 				slog.Debug("decodeHcl: error parsing hcl", "error", err)
@@ -108,10 +95,11 @@ func decodeHcl(
 //
 // If both of those are true, it is likely a parent module
 func parseModule(path string, terragruntOptions *options.TerragruntOptions) (isParent bool, includes []config.IncludeConfig, err error) {
-	configString, err := util.ReadFileAsString(path)
+	configBytes, err := os.ReadFile(path)
 	if err != nil {
 		return false, nil, err
 	}
+	configString := string(configBytes)
 
 	parser := hclparse.NewParser()
 	file, err := parseHcl(parser, configString, path)
@@ -120,7 +108,7 @@ func parseModule(path string, terragruntOptions *options.TerragruntOptions) (isP
 	}
 
 	// Decode just the `include` and `import` blocks, and verify that it's allowed here
-	extensions := config.EvalContextExtensions{}
+	extensions := EvalContextExtensions{}
 	evalContext, err := CreateTerragruntEvalContext(extensions, path, terragruntOptions)
 	if err != nil {
 		return false, nil, err
@@ -141,8 +129,6 @@ func parseModule(path string, terragruntOptions *options.TerragruntOptions) (isP
 		return false, nil, err
 	}
 
-	// We don't need to check the errors/diagnostics coming from `decodeHcl`, as when errors come up,
-	// it will leave the partially parsed result in the output object.
 	var parsed parsedHcl
 	decodeHcl(file, path, &parsed, evalContext)
 
